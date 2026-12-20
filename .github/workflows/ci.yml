@@ -13,61 +13,57 @@ jobs:
   linux:
     runs-on: ubuntu-22.04
 
+    defaults:
+      run:
+        working-directory: source/colab-server-src/colab-server
+
     steps:
       - name: Download source
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPOSITORY: ${{ github.repository }}
-          GH_REF: ${{ github.sha }}
+          GH_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+        working-directory: .
         run: |
+          set -e
+
           curl -fL \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/$GH_REPOSITORY/tarball/$GH_REF" \
             -o source.tar.gz
 
-          mkdir source
+          mkdir -p source
           tar -xzf source.tar.gz -C source --strip-components=1
 
-      - name: Find Cargo project
-        id: cargo
-        shell: bash
-        run: |
-          FILE=$(find source -name Cargo.toml -not -path '*/target/*' | head -n 1)
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
 
-          if [ -z "$FILE" ]; then
-            echo "Cargo.toml not found"
-            find source -maxdepth 4 -type f
-            exit 1
-          fi
-
-          DIR=$(dirname "$FILE")
-          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: source/colab-server-src/colab-server -> target
 
       - name: Test
-        working-directory: ${{ steps.cargo.outputs.dir }}
         run: cargo test --locked
 
       - name: Build
-        working-directory: ${{ steps.cargo.outputs.dir }}
         run: cargo build --release --locked
 
-      - name: Integration tests
-        working-directory: ${{ steps.cargo.outputs.dir }}
-        run: sudo tests/integration.sh target/release/cs
+      - name: Prepare Linux artifact
+        run: |
+          mkdir -p dist
+          cp target/release/cs dist/cs-linux-x86_64
 
-      - name: Prepare binary
-        working-directory: ${{ steps.cargo.outputs.dir }}
-        run: cp target/release/cs cs-linux-x86_64
-
-      - uses: actions/upload-artifact@v4
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
         with:
           name: cs-linux-x86_64
-          path: ${{ steps.cargo.outputs.dir }}/cs-linux-x86_64
+          path: source/colab-server-src/colab-server/dist/cs-linux-x86_64
+          if-no-files-found: error
+
+      - name: Integration tests
+        run: sudo bash tests/integration.sh target/release/cs
 
   windows:
     runs-on: windows-latest
@@ -78,7 +74,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPOSITORY: ${{ github.repository }}
-          GH_REF: ${{ github.sha }}
+          GH_REF: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           $url = "https://api.github.com/repos/$env:GH_REPOSITORY/tarball/$env:GH_REF"
 
@@ -87,66 +83,65 @@ jobs:
             Accept = "application/vnd.github+json"
           }
 
-          Invoke-WebRequest -Uri $url -Headers $headers -OutFile source.tar.gz
+          Invoke-WebRequest `
+            -Uri $url `
+            -Headers $headers `
+            -OutFile source.tar.gz
 
           New-Item -ItemType Directory -Force source | Out-Null
+
           tar -xzf source.tar.gz -C source --strip-components=1
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Extraction failed"
+            throw "Source extraction failed"
           }
 
-      - name: Find Cargo project
-        id: cargo
-        shell: pwsh
-        run: |
-          $file = Get-ChildItem source -Filter Cargo.toml -Recurse |
-            Where-Object { $_.FullName -notmatch '\\target\\' } |
-            Select-Object -First 1
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
 
-          if (-not $file) {
-            Get-ChildItem source -Recurse -File
-            throw "Cargo.toml not found"
-          }
-
-          $dir = $file.Directory.FullName
-          "dir=$dir" >> $env:GITHUB_OUTPUT
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: source/colab-server-src/colab-server -> target
 
       - name: Test
-        working-directory: ${{ steps.cargo.outputs.dir }}
+        working-directory: source/colab-server-src/colab-server
         run: cargo test --locked
 
       - name: Build
-        working-directory: ${{ steps.cargo.outputs.dir }}
+        working-directory: source/colab-server-src/colab-server
         run: cargo build --release --locked
 
-      - name: Prepare binary
-        working-directory: ${{ steps.cargo.outputs.dir }}
-        run: Copy-Item target/release/cs.exe cs-windows-x86_64.exe
+      - name: Prepare Windows artifact
+        working-directory: source/colab-server-src/colab-server
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/cs.exe dist/cs-windows-x86_64.exe
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
         with:
           name: cs-windows-x86_64
-          path: ${{ steps.cargo.outputs.dir }}/cs-windows-x86_64.exe
+          path: source/colab-server-src/colab-server/dist/cs-windows-x86_64.exe
+          if-no-files-found: error
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [linux, windows]
+
     runs-on: ubuntu-22.04
 
     permissions:
       contents: write
 
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - uses: softprops/action-gh-release@v2
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
         with:
           files: "dist/*"
