@@ -6,61 +6,123 @@ on:
     tags: ["v*"]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   linux:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
+
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Download source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_REF: ${{ github.ref }}
+        shell: bash
+        run: |
+          set -e
+
+          curl -fL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GH_REPOSITORY/tarball/$GH_REF" \
+            -o source.tar.gz
+
+          mkdir source
+          tar -xzf source.tar.gz -C source --strip-components=1
 
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
 
-      - run: cargo test --locked
-      - run: cargo build --release --locked
-      - run: sudo tests/integration.sh target/release/cs
-      - run: cp target/release/cs cs-linux-x86_64
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: source
+
+      - name: Test
+        working-directory: source
+        run: cargo test --locked
+
+      - name: Build
+        working-directory: source
+        run: cargo build --release --locked
+
+      - name: Integration tests
+        working-directory: source
+        run: sudo tests/integration.sh target/release/cs
+
+      - name: Prepare binary
+        working-directory: source
+        run: cp target/release/cs cs-linux-x86_64
 
       - uses: actions/upload-artifact@v4
         with:
           name: cs-linux-x86_64
-          path: cs-linux-x86_64
+          path: source/cs-linux-x86_64
 
   windows:
     runs-on: windows-latest
-    steps:
-      - name: Install Git with SHA-256 support
-        shell: pwsh
-        run: |
-          choco upgrade git -y --no-progress
-          $git = (Get-Command git).Source
-          & $git --version
-          & $git init --object-format=sha256 test-repo
-          if ($LASTEXITCODE -ne 0) {
-            throw "Git does not support SHA-256 repositories"
-          }
-          Remove-Item test-repo -Recurse -Force
 
-      - name: Checkout
-        uses: actions/checkout@v4
+    steps:
+      - name: Download source
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_REF: ${{ github.ref }}
+        run: |
+          $url = "https://api.github.com/repos/$env:GH_REPOSITORY/tarball/$env:GH_REF"
+
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = "application/vnd.github+json"
+            "X-GitHub-Api-Version" = "2022-11-28"
+          }
+
+          Invoke-WebRequest `
+            -Uri $url `
+            -Headers $headers `
+            -OutFile source.tar.gz
+
+          New-Item -ItemType Directory -Force source | Out-Null
+
+          tar -xzf source.tar.gz -C source --strip-components=1
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Source extraction failed"
+          }
 
       - uses: dtolnay/rust-toolchain@stable
+
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: source
 
-      - run: cargo test --locked
-      - run: cargo build --release --locked
+      - name: Test
+        working-directory: source
+        run: cargo test --locked
 
-      - run: Copy-Item target/release/cs.exe cs-windows-x86_64.exe
+      - name: Build
+        working-directory: source
+        run: cargo build --release --locked
+
+      - name: Prepare binary
+        working-directory: source
+        run: Copy-Item target/release/cs.exe cs-windows-x86_64.exe
 
       - uses: actions/upload-artifact@v4
         with:
           name: cs-windows-x86_64
-          path: cs-windows-x86_64.exe
+          path: source/cs-windows-x86_64.exe
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows]
-    runs-on: ubuntu-24.04
+
+    needs:
+      - linux
+      - windows
+
+    runs-on: ubuntu-22.04
+
     permissions:
       contents: write
 
