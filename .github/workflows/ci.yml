@@ -8,24 +8,17 @@ on:
 
 jobs:
   linux:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
-
       - uses: Swatinem/rust-cache@v2
 
       - run: cargo test --locked
-
       - run: cargo build --release --locked
-
       - run: sudo tests/integration.sh target/release/cs
-
       - run: cp target/release/cs cs-linux-x86_64
 
       - uses: actions/upload-artifact@v4
@@ -36,18 +29,25 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
+      - name: Install Git with SHA-256 support
+        shell: pwsh
+        run: |
+          choco upgrade git -y --no-progress
+          $git = (Get-Command git).Source
+          & $git --version
+          & $git init --object-format=sha256 test-repo
+          if ($LASTEXITCODE -ne 0) {
+            throw "Git does not support SHA-256 repositories"
+          }
+          Remove-Item test-repo -Recurse -Force
+
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
-
       - uses: Swatinem/rust-cache@v2
 
       - run: cargo test --locked
-
       - run: cargo build --release --locked
 
       - run: Copy-Item target/release/cs.exe cs-windows-x86_64.exe
@@ -60,7 +60,7 @@ jobs:
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [linux, windows]
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
 
