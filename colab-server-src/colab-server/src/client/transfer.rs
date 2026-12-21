@@ -55,6 +55,17 @@ pub async fn upload_file(api: &Api, local: &Path, remote: &str, overwrite: bool,
             }
         }
     }
+    if offset == 0 && !overwrite {
+        // Don't stream a body the server is going to reject: it may reply and hang up mid-upload,
+        // which would surface as a confusing "Broken pipe" instead of "already exists".
+        if api.stat(remote).await?.is_some() {
+            if no_clobber {
+                pb.inc(size);
+                return Ok(Uploaded::Skipped);
+            }
+            bail!("{remote} already exists (use -f to overwrite, or -n to skip)");
+        }
+    }
     let mut file = tokio::fs::File::open(local).await.with_context(|| format!("cannot open {}", local.display()))?;
     let mut fails = 0u32;
     loop {

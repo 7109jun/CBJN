@@ -163,6 +163,31 @@ pub async fn read_file(State(s): State<Shared>, Query(q): Query<PathQ>, headers:
 /// Chunked / resumable upload. Data is appended to `<target>.cs-part`; the last chunk
 /// (`final=true`) verifies the size and atomically renames it into place.
 pub async fn write_file(State(s): State<Shared>, Query(q): Query<PutQ>, headers: HeaderMap, body: Body) -> ApiResult<Json<PutResp>> {
+    let mut stream = body.into_data_stream();
+    let result = write_file_inner(&s, &q, &headers, &mut stream).await;
+    if result.is_err() {
+        // Reply only after discarding the rest of the body. Answering (and closing) while the
+        // client is still sending makes it fail with "Broken pipe" instead of seeing our error.
+        drain(&mut stream).await;
+    }
+    result
+}
+
+async fn drain(stream: &mut axum::body::BodyDataStream) {
+    let limit = 2 * CHUNK_SIZE;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut n = 0u64;
+        while let Some(Ok(chunk)) = stream.next().await {
+            n += chunk.len() as u64;
+            if n > limit {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+async fn write_file_inner(s: &Shared, q: &PutQ, headers: &HeaderMap, stream: &mut axum::body::BodyDataStream) -> ApiResult<Json<PutResp>> {
     let target = s.sb.resolve_new(&q.path)?;
     if target == s.sb.root() {
         return Err(ApiError::BadRequest("path is the server root".into()));
@@ -210,7 +235,6 @@ pub async fn write_file(State(s): State<Shared>, Query(q): Query<PutQ>, headers:
     };
     f.seek(io::SeekFrom::End(0)).await?;
 
-    let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| ApiError::BadRequest(format!("upload interrupted: {e}")))?;
         f.write_all(&chunk).await?;
