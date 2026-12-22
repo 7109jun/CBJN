@@ -240,6 +240,7 @@ pub fn app_title(kind: AppKind, ko: bool) -> &'static str {
         (AppKind::Capture, true) => "캡처 도구",
         (AppKind::Jobs, false) => "Tasks",
         (AppKind::Jobs, true) => "작업",
+        (AppKind::Firefox, _) => "Firefox",
     }
 }
 

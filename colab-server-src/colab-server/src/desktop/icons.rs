@@ -118,6 +118,17 @@ pub fn tasks(p: &Painter, r: Rect) {
     }
 }
 
+/// A generic "browser" icon (orange globe), not the Firefox logo.
+pub fn firefox(p: &Painter, r: Rect) {
+    let c = r.center();
+    let rad = r.width().min(r.height()) * 0.40;
+    p.circle_filled(c, rad, Color32::from_rgb(0xff, 0x8a, 0x2b));
+    let line = Stroke::new(1.6, Color32::WHITE);
+    p.circle_stroke(c, rad * 0.62, line);
+    p.line_segment([c - vec2(rad, 0.0), c + vec2(rad, 0.0)], line);
+    p.line_segment([c - vec2(0.0, rad), c + vec2(0.0, rad)], line);
+}
+
 pub fn pc(p: &Painter, r: Rect) {
     let c = Color32::from_rgb(0x5c, 0x6b, 0x82);
     rr(p, sub(r, 0.12, 0.16, 0.88, 0.68), 3, Color32::from_rgb(0xdb, 0xe8, 0xfb));
@@ -135,6 +146,7 @@ pub fn app(p: &Painter, r: Rect, kind: AppKind, trash_full: bool) {
         AppKind::Calendar => calendar(p, r),
         AppKind::Capture => capture(p, r),
         AppKind::Jobs => tasks(p, r),
+        AppKind::Firefox => firefox(p, r),
     }
 }
 

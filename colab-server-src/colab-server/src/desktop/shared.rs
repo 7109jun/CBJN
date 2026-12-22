@@ -16,6 +16,7 @@ pub enum AppKind {
     Calendar,
     Capture,
     Jobs,
+    Firefox,
 }
 
 /// Everything the UI can ask the desktop to do. The UI never touches the network itself.
@@ -23,6 +24,8 @@ pub enum Action {
     Open(AppKind),
     OpenExplorerAt(String),
     OpenFile(String),
+    Browse(String),
+    BrowseServerFile(String),
     Navigate { win: u64, path: String, record: bool },
     Back(u64),
     Forward(u64),
