@@ -71,6 +71,10 @@ pub struct Desktop {
     focus: Option<u64>,
     clip: Option<Clip>,
     trash: TrashState,
+    /// Answers to older requests must not overwrite newer ones: only the latest sequence number counts.
+    trash_seq: u64,
+    list_seq: std::collections::HashMap<u64, u64>,
+    seq: u64,
     toasts: Vec<(String, Instant)>,
     pub ko: bool,
     online: bool,
@@ -145,6 +149,9 @@ impl Desktop {
             focus: None,
             clip: None,
             trash: TrashState::default(),
+            trash_seq: 0,
+            list_seq: Default::default(),
+            seq: 0,
             toasts: vec![],
             ko,
             online: false,
@@ -291,12 +298,15 @@ impl Desktop {
         });
     }
 
-    fn list(&self, win: u64, path: &str) {
+    fn list(&mut self, win: u64, path: &str) {
         let Some(api) = self.api.clone() else { return };
+        self.seq += 1;
+        let seq = self.seq;
+        self.list_seq.insert(win, seq);
         let path = path.to_string();
         self.net.spawn(async move {
             let res = api.list(&path).await.map_err(es);
-            Msg::Listed { win, path, res }
+            Msg::Listed { win, path, seq, res }
         });
     }
 
@@ -320,7 +330,9 @@ impl Desktop {
     fn refresh_trash(&mut self) {
         let Some(api) = self.api.clone() else { return };
         self.trash.loading = true;
-        self.net.spawn(async move { Msg::Trash(trash_list(&api).await.map_err(es)) });
+        self.trash_seq += 1;
+        let seq = self.trash_seq;
+        self.net.spawn(async move { Msg::Trash(seq, trash_list(&api).await.map_err(es)) });
     }
 
     fn poll(&mut self) {
@@ -397,7 +409,10 @@ impl Desktop {
                 }
                 Err(_) => self.online = false,
             },
-            Msg::Listed { win, path, res } => {
+            Msg::Listed { win, path, seq, res } => {
+                if self.list_seq.get(&win) != Some(&seq) {
+                    return; // a newer listing is on its way
+                }
                 if let Some(e) = self.explorer_mut(win) {
                     match res {
                         Ok(l) => e.set_entries(&path, l.entries),
@@ -450,7 +465,10 @@ impl Desktop {
                     self.refresh_trash();
                 }
             }
-            Msg::Trash(r) => {
+            Msg::Trash(seq, r) => {
+                if seq != self.trash_seq {
+                    return;
+                }
                 self.trash.loading = false;
                 match r {
                     Ok(i) => {

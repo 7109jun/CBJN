@@ -29,12 +29,12 @@ pub enum Msg {
     Connected(Res<(Arc<Api>, SystemInfo)>),
     System(Res<SystemInfo>),
     Jobs(Res<Vec<JobInfo>>),
-    Listed { win: u64, path: String, res: Res<ListResp> },
+    Listed { win: u64, path: String, seq: u64, res: Res<ListResp> },
     Loaded { win: u64, path: String, res: Res<(Vec<u8>, String)> },
     Saved { win: u64, path: String, res: Res<String> },
     /// A mutating operation finished. `job` is a background job the server started for it.
     Done { what: String, res: Res<Option<u64>>, files: bool, trash: bool },
-    Trash(Res<Vec<TrashItem>>),
+    Trash(u64, Res<Vec<TrashItem>>),
     Shot(Arc<egui::ColorImage>),
     ScriptShot(Res<std::path::PathBuf>),
 }
