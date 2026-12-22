@@ -33,6 +33,14 @@ pub struct PutQ {
     pub fin: Option<bool>,
     pub total: Option<u64>,
     pub overwrite: Option<bool>,
+    /// Modification time (unix seconds) to stamp on the finished file.
+    pub mtime: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub struct TreeQ {
+    pub path: String,
+    pub limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -249,6 +257,9 @@ async fn write_file_inner(s: &Shared, q: &PutQ, headers: &HeaderMap, stream: &mu
         }
         f.sync_all().await?;
         drop(f);
+        if let Some(m) = q.mtime {
+            set_mtime(&part, m).await;
+        }
         tokio::fs::rename(&part, &target).await?;
     }
     Ok(Json(PutResp { size: len, done: fin }))
@@ -408,6 +419,9 @@ fn copy_file(src: &Path, dst: &Path, meta: &Metadata, job: &super::jobs::Job) ->
         }
         let _ = std::fs::set_permissions(&tmp, meta.permissions());
         w.sync_all()?;
+        if let Ok(m) = meta.modified() {
+            let _ = w.set_modified(m); // keep mtimes so `cs sync` sees copies as identical
+        }
         std::fs::rename(&tmp, dst)
     })();
     if result.is_err() {
@@ -447,4 +461,56 @@ fn tokio_stream_from(
     mut rx: tokio::sync::mpsc::Receiver<io::Result<bytes::Bytes>>,
 ) -> impl futures_util::Stream<Item = io::Result<bytes::Bytes>> {
     futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
+}
+
+/// Best-effort: some filesystems (FUSE mounts such as Drive) refuse to change times.
+async fn set_mtime(path: &Path, secs: u64) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = path.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        let f = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW).open(path)?;
+        f.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(secs))
+    })
+    .await;
+}
+
+/// Recursive flat listing for sync and the desktop app. Symlinks and `.cs-part` files are hidden.
+pub async fn tree(State(s): State<Shared>, Query(q): Query<TreeQ>) -> ApiResult<Json<TreeResp>> {
+    let root = s.sb.resolve_existing(&q.path)?;
+    if !tokio::fs::metadata(&root).await?.is_dir() {
+        return Err(ApiError::BadRequest("not a directory".into()));
+    }
+    let limit = q.limit.unwrap_or(500_000).clamp(1, 1_000_000);
+    let resp = tokio::task::spawn_blocking(move || walk_tree(&root, limit)).await.map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(Json(resp))
+}
+
+fn walk_tree(root: &Path, limit: usize) -> TreeResp {
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    'outer: while let Some((dir, rel)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(PART_SUFFIX) {
+                continue;
+            }
+            let (Ok(ft), Ok(meta)) = (e.file_type(), e.metadata()) else { continue };
+            if ft.is_symlink() || !(ft.is_dir() || ft.is_file()) {
+                continue;
+            }
+            if entries.len() >= limit {
+                truncated = true;
+                break 'outer;
+            }
+            let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            if ft.is_dir() {
+                stack.push((e.path(), path.clone()));
+            }
+            entries.push(TreeEntry { path, is_dir: ft.is_dir(), size: if ft.is_dir() { 0 } else { meta.len() }, modified: mtime_secs(&meta) });
+        }
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    TreeResp { entries, truncated }
 }

@@ -133,3 +133,38 @@ pub struct JobInfo {
 fn yes() -> bool {
     true
 }
+
+/// Flat, recursive listing entry; `path` is relative to the requested directory ('/'-separated).
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct TreeEntry {
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct TreeResp {
+    pub entries: Vec<TreeEntry>,
+    pub truncated: bool,
+}
+
+/// Unpack an archive that already lives on the server (used by `cs restore`).
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ExtractRequest {
+    pub path: String,
+    pub dest: String,
+    #[serde(default)]
+    pub remove_archive: bool,
+}
+
+/// What the server publishes (to a private Gist) so clients can find it after a restart.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Endpoint {
+    pub url: String,
+    /// "running" | "stopped"
+    pub state: String,
+    pub updated: u64,
+    pub platform: String,
+    pub version: String,
+}

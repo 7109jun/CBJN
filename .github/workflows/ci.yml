@@ -47,19 +47,33 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      - name: Test desktop
+        run: cargo test --locked --features desktop --test desktop
+
       - name: Build
         run: cargo build --release --locked
+
+      - name: Build desktop
+        run: cargo build --release --locked --features desktop --bin cs-desktop
 
       - name: Prepare Linux artifact
         run: |
           mkdir -p dist
           cp target/release/cs dist/cs-linux-x86_64
+          cp target/release/cs-desktop dist/cs-desktop-linux-x86_64
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
           name: cs-linux-x86_64
           path: source/colab-server-src/colab-server/dist/cs-linux-x86_64
+          if-no-files-found: error
+
+      - name: Upload Linux desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cs-desktop-linux-x86_64
+          path: source/colab-server-src/colab-server/dist/cs-desktop-linux-x86_64
           if-no-files-found: error
 
       - name: Integration tests
@@ -112,17 +126,29 @@ jobs:
         working-directory: source/colab-server-src/colab-server
         run: cargo build --release --locked
 
+      - name: Build desktop
+        working-directory: source/colab-server-src/colab-server
+        run: cargo build --release --locked --features desktop --bin cs-desktop
+
       - name: Prepare Windows artifact
         working-directory: source/colab-server-src/colab-server
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/cs.exe dist/cs-windows-x86_64.exe
+          Copy-Item target/release/cs-desktop.exe dist/cs-desktop-windows-x86_64.exe
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: cs-windows-x86_64
           path: source/colab-server-src/colab-server/dist/cs-windows-x86_64.exe
+          if-no-files-found: error
+
+      - name: Upload Windows desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cs-desktop-windows-x86_64
+          path: source/colab-server-src/colab-server/dist/cs-desktop-windows-x86_64.exe
           if-no-files-found: error
 
   release:

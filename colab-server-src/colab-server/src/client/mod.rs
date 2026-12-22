@@ -1,7 +1,10 @@
-mod api;
-mod config;
-mod fmt;
-mod transfer;
+pub mod api;
+pub mod config;
+pub mod fmt;
+pub mod save;
+mod sync;
+mod tail;
+pub mod transfer;
 
 use crate::cli::Cmd;
 use crate::common::*;
@@ -43,10 +46,33 @@ async fn dest_for(api: &Api, dest: Option<&str>, name: &str) -> Result<String> {
     }
 }
 
+/// Add a hint when a network failure probably means the runtime is gone.
+fn annotate(e: anyhow::Error) -> anyhow::Error {
+    let network = e.chain().any(|c| {
+        c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect() || r.is_timeout())
+            || c.downcast_ref::<api::HttpError>().is_some_and(|h| matches!(h.status, 502 | 503 | 504 | 522 | 524 | 530))
+    });
+    match (network, api::ENDPOINT.get()) {
+        (true, Some(ep)) => {
+            let ago = fmt::age(fmt::now_secs().saturating_sub(ep.updated));
+            e.context(format!(
+                "cannot reach the server (it published this address {ago} ago from {}). The runtime may have been recycled: start your notebook again and `cs` will find the new address",
+                ep.platform
+            ))
+        }
+        _ => e,
+    }
+}
+
 pub async fn run(cmd: Cmd) -> Result<()> {
+    run_inner(cmd).await.map_err(annotate)
+}
+
+async fn run_inner(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Serve(_) => unreachable!("handled in main"),
         Cmd::Connect { url, token } => connect(&url, &token).await,
+        Cmd::Setup { github_token, token, gist_id } => setup(&github_token, token, gist_id).await,
         Cmd::Info => info().await,
         Cmd::Ls { path, long } => ls(&rpath(&path), long).await,
         Cmd::Cat { path } => cat(&rpath(&path)).await,
@@ -55,22 +81,28 @@ pub async fn run(cmd: Cmd) -> Result<()> {
         Cmd::Put { local, remote, force, no_clobber } => put(&local, remote.as_deref(), force, no_clobber).await,
         Cmd::Get { remote, local, force, archive } => get(&rpath(&remote), local.as_deref(), force, archive).await,
         Cmd::Mkdir { path } => {
-            Api::from_config()?.mkdir(&rpath(&path)).await?;
+            Api::from_config().await?.mkdir(&rpath(&path)).await?;
             Ok(())
         }
         Cmd::Rm { path, recursive } => {
             let p = rpath(&path);
-            Api::from_config()?.rm(&p, recursive).await.with_context(|| format!("cannot remove {p}"))
+            Api::from_config().await?.rm(&p, recursive).await.with_context(|| format!("cannot remove {p}"))
         }
         Cmd::Mv { from, to, force } => transfer_cmd(true, &from, &to, force).await,
         Cmd::Cp { from, to, force } => transfer_cmd(false, &from, &to, force).await,
         Cmd::Dl { url, dest, sha256, extract, connections, headers, force, detach } => {
             dl(url, dest, sha256, extract, connections, headers, force, detach).await
         }
+        Cmd::Sync { local, remote, pull, delete, dry_run, force, exclude } => {
+            sync::run(&Api::from_config().await?, &local, &remote, sync::Opts { pull, delete, dry_run, force, exclude }).await
+        }
+        Cmd::Tail { path, follow, lines } => tail::run(&Api::from_config().await?, &rpath(&path), follow, lines).await,
+        Cmd::Save { remote, out, format, force } => save::save(&Api::from_config().await?, &rpath(&remote), out.as_deref(), &format, force).await,
+        Cmd::Restore { archive, dest, keep } => save::restore(&Api::from_config().await?, &archive, &dest, keep).await,
         Cmd::Jobs { id } => jobs(id).await,
-        Cmd::Wait { id } => follow_job(&Api::from_config()?, id).await,
+        Cmd::Wait { id } => follow_job(&Api::from_config().await?, id).await,
         Cmd::Cancel { id } => {
-            let j = Api::from_config()?.cancel(id).await?;
+            let j = Api::from_config().await?.cancel(id).await?;
             println!("job {} is now {}", j.id, format!("{:?}", j.state).to_lowercase());
             Ok(())
         }
@@ -84,7 +116,7 @@ async fn connect(url: &str, token: &str) -> Result<()> {
     }
     let api = Api::new(url, token.trim())?;
     let sys = api.system().await.context("could not reach the server with that URL/token")?;
-    config::save(&config::Profile { url: url.into(), token: token.trim().into() })?;
+    config::save(&config::Profile { url: url.into(), token: token.trim().into(), gist_id: None, github_token: None })?;
     println!("connected: {} server, root {}, {} free", sys.platform, sys.root, human_bytes(sys.disk_free));
     if let Some(d) = &sys.drive {
         if !d.mounted {
@@ -94,8 +126,37 @@ async fn connect(url: &str, token: &str) -> Result<()> {
     Ok(())
 }
 
+async fn setup(github_token: &str, token: Option<String>, gist_id: Option<String>) -> Result<()> {
+    let token = match token {
+        Some(t) if t.trim().len() >= 16 => t.trim().to_string(),
+        Some(_) => bail!("the access token must be at least 16 characters"),
+        None => config::random_token()?,
+    };
+    let gh = crate::gist::Gist::new(reqwest::Client::new(), github_token);
+    let id = match gist_id {
+        Some(id) => {
+            gh.read(&id).await.context("cannot read the given gist (is it yours, and does the token have the 'gist' scope?)")?;
+            id.trim().to_string()
+        }
+        None => {
+            let placeholder = Endpoint { url: String::new(), state: "stopped".into(), updated: fmt::now_secs(), platform: "none".into(), version: env!("CARGO_PKG_VERSION").into() };
+            gh.create(&placeholder).await?
+        }
+    };
+    config::save(&config::Profile { url: String::new(), token: token.clone(), gist_id: Some(id.clone()), github_token: Some(github_token.trim().to_string()) })?;
+    println!("automatic reconnect is set up (secret gist {id}).\n");
+    println!("Add these three secrets to your notebook runtime, then run the notebook cell:");
+    println!("  Colab : the key icon in the left sidebar -> Secrets (enable 'Notebook access')");
+    println!("  Kaggle: Add-ons -> Secrets\n");
+    println!("  CS_TOKEN         {token}");
+    println!("  CS_GITHUB_TOKEN  (the GitHub token you just used)");
+    println!("  CS_GIST_ID       {id}\n");
+    println!("From now on `cs ls`, `cs put` ... find the server by themselves, also after the runtime restarts.");
+    Ok(())
+}
+
 async fn info() -> Result<()> {
-    let s = Api::from_config()?.system().await?;
+    let s = Api::from_config().await?.system().await?;
     println!("server    cs {} ({})", s.version, s.platform);
     println!("root      {}", s.root);
     println!("disk      {} free of {}", human_bytes(s.disk_free), human_bytes(s.disk_total));
@@ -106,11 +167,14 @@ async fn info() -> Result<()> {
     }
     let up = s.uptime_secs;
     println!("uptime    {}h {:02}m", up / 3600, up % 3600 / 60);
+    if let Some(ep) = api::ENDPOINT.get() {
+        println!("auto      address published {} ago by {} ({})", fmt::age(fmt::now_secs().saturating_sub(ep.updated)), ep.platform, ep.state);
+    }
     Ok(())
 }
 
 async fn ls(path: &str, long: bool) -> Result<()> {
-    let api = Api::from_config()?;
+    let api = Api::from_config().await?;
     let l = api.list(path).await?;
     for e in &l.entries {
         let suffix = if e.is_dir { "/" } else { "" };
@@ -127,7 +191,7 @@ async fn ls(path: &str, long: bool) -> Result<()> {
 }
 
 async fn cat(path: &str) -> Result<()> {
-    let api = Api::from_config()?;
+    let api = Api::from_config().await?;
     let st = api.stat(path).await?.with_context(|| format!("{path}: no such file"))?;
     if st.is_dir {
         bail!("{path} is a directory");
@@ -188,7 +252,7 @@ fn editor_command() -> Vec<String> {
 }
 
 async fn edit(path: &str) -> Result<()> {
-    let api = Api::from_config()?;
+    let api = Api::from_config().await?;
     let st = api.stat(path).await?.with_context(|| format!("{path}: no such file (use `cs write` to create it)"))?;
     if st.is_dir {
         bail!("{path} is a directory");
@@ -219,7 +283,7 @@ async fn edit(path: &str) -> Result<()> {
         if size > CHUNK_SIZE {
             bail!("edited file is too large to save in one request; kept at {}", local.display());
         }
-        api.put_chunk(path, 0, true, size, true, Some(&st.etag), Bytes::from(edited))
+        api.put_chunk(path, 0, true, size, true, Some(&st.etag), None, Bytes::from(edited))
             .await
             .with_context(|| format!("could not save; your edited copy is kept at {}", local.display()))?;
         println!("saved {path} ({})", human_bytes(size));
@@ -229,7 +293,7 @@ async fn edit(path: &str) -> Result<()> {
 }
 
 async fn write(path: &str, text: Option<String>) -> Result<()> {
-    let api = Api::from_config()?;
+    let api = Api::from_config().await?;
     let data = match text {
         Some(t) => t.into_bytes(),
         None => {
@@ -242,7 +306,7 @@ async fn write(path: &str, text: Option<String>) -> Result<()> {
     if size > CHUNK_SIZE {
         bail!("input is larger than {}; use `cs put` for big files", human_bytes(CHUNK_SIZE));
     }
-    api.put_chunk(path, 0, true, size, true, None, Bytes::from(data)).await?;
+    api.put_chunk(path, 0, true, size, true, None, None, Bytes::from(data)).await?;
     println!("wrote {path} ({})", human_bytes(size));
     Ok(())
 }
@@ -273,7 +337,7 @@ fn walk(local: &Path, remote: &str, plan: &mut Plan) -> Result<()> {
 }
 
 async fn put(local: &str, remote: Option<&str>, force: bool, no_clobber: bool) -> Result<()> {
-    let api = Api::from_config()?;
+    let api = Api::from_config().await?;
     let local = PathBuf::from(local);
     let meta = std::fs::metadata(&local).with_context(|| format!("cannot read {}", local.display()))?;
     let name = local.file_name().map(|n| n.to_string_lossy().into_owned()).context("cannot determine the file name; give an explicit path")?;
@@ -316,7 +380,7 @@ async fn put(local: &str, remote: Option<&str>, force: bool, no_clobber: bool) -
 }
 
 async fn get(remote: &str, local: Option<&str>, force: bool, archive: bool) -> Result<()> {
-    let api = Api::from_config()?;
+    let api = Api::from_config().await?;
     let st = api.stat(remote).await?.with_context(|| format!("{remote}: no such file or directory"))?;
     let name = match rbase(remote) {
         "" => "root",
@@ -328,7 +392,7 @@ async fn get(remote: &str, local: Option<&str>, force: bool, archive: bool) -> R
             dest = dest.join(name);
         }
         let pb = bar(st.size, name);
-        transfer::download_file(&api, remote, &dest, st.size, force, &pb).await?;
+        transfer::download_file(&api, remote, &dest, st.size, force, st.modified, &pb).await?;
         pb.finish_and_clear();
         println!("saved {} ({})", dest.display(), human_bytes(st.size));
         return Ok(());
@@ -359,7 +423,7 @@ async fn get(remote: &str, local: Option<&str>, force: bool, archive: bool) -> R
 }
 
 async fn transfer_cmd(is_move: bool, from: &str, to: &str, force: bool) -> Result<()> {
-    let api = Api::from_config()?;
+    let api = Api::from_config().await?;
     let from = rpath(from);
     let dest = dest_for(&api, Some(to), rbase(&from)).await?;
     let res = if is_move { api.mv(&from, &dest, force).await? } else { api.cp(&from, &dest, force).await? };
@@ -374,7 +438,7 @@ async fn transfer_cmd(is_move: bool, from: &str, to: &str, force: bool) -> Resul
 
 #[allow(clippy::too_many_arguments)]
 async fn dl(url: String, dest: String, sha256: Option<String>, extract: bool, connections: Option<usize>, headers: Vec<String>, force: bool, detach: bool) -> Result<()> {
-    let api = Api::from_config()?;
+    let api = Api::from_config().await?;
     let req = DownloadRequest { url, dest: rpath(&dest), sha256, extract, connections, headers, overwrite: force };
     let id = api.start_download(&req).await?;
     if detach {
@@ -427,7 +491,7 @@ async fn follow_job(api: &Api, id: u64) -> Result<()> {
 }
 
 async fn jobs(id: Option<u64>) -> Result<()> {
-    let api = Api::from_config()?;
+    let api = Api::from_config().await?;
     let list = match id {
         Some(id) => vec![api.job(id).await?],
         None => api.jobs().await?,

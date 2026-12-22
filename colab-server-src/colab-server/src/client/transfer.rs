@@ -44,7 +44,9 @@ pub enum Uploaded {
 /// Upload one local file in 32 MiB chunks. Interrupted uploads resume from the server's
 /// `.cs-part` file, both within this call (after a transient error) and on a later run.
 pub async fn upload_file(api: &Api, local: &Path, remote: &str, overwrite: bool, no_clobber: bool, if_match: Option<&str>, pb: &ProgressBar) -> Result<Uploaded> {
-    let size = tokio::fs::metadata(local).await?.len();
+    let meta = tokio::fs::metadata(local).await?;
+    let size = meta.len();
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
     let part = format!("{remote}{PART_SUFFIX}");
     let mut offset = 0u64;
     if size > CHUNK_SIZE {
@@ -74,7 +76,7 @@ pub async fn upload_file(api: &Api, local: &Path, remote: &str, overwrite: bool,
         file.seek(io::SeekFrom::Start(offset)).await?;
         file.read_exact(&mut buf).await?;
         let fin = offset + len == size;
-        match api.put_chunk(remote, offset, fin, size, overwrite, if_match, Bytes::from(buf)).await {
+        match api.put_chunk(remote, offset, fin, size, overwrite, if_match, mtime, Bytes::from(buf)).await {
             Ok(_) => {
                 pb.inc(len);
                 offset += len;
@@ -111,7 +113,14 @@ pub async fn upload_file(api: &Api, local: &Path, remote: &str, overwrite: bool,
 }
 
 /// Download one file with resume (`<local>.cs-part`) and retries.
-pub async fn download_file(api: &Api, remote: &str, local: &Path, size: u64, force: bool, pb: &ProgressBar) -> Result<()> {
+/// Stamp a modification time (unix seconds) on a local file; best effort.
+pub fn set_local_mtime(path: &Path, secs: u64) {
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs));
+    }
+}
+
+pub async fn download_file(api: &Api, remote: &str, local: &Path, size: u64, force: bool, mtime: Option<u64>, pb: &ProgressBar) -> Result<()> {
     if local.exists() && !force {
         bail!("{} already exists (use -f to overwrite)", local.display());
     }
@@ -120,6 +129,9 @@ pub async fn download_file(api: &Api, remote: &str, local: &Path, size: u64, for
     }
     if size == 0 {
         tokio::fs::File::create(local).await?;
+        if let Some(m) = mtime {
+            set_local_mtime(local, m);
+        }
         return Ok(());
     }
     let tmp = PathBuf::from(format!("{}{}", local.display(), PART_SUFFIX));
@@ -167,6 +179,9 @@ pub async fn download_file(api: &Api, remote: &str, local: &Path, size: u64, for
         }
     }
     tokio::fs::rename(&tmp, local).await?;
+    if let Some(m) = mtime {
+        set_local_mtime(local, m);
+    }
     Ok(())
 }
 
