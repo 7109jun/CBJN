@@ -10,7 +10,7 @@ TOKEN=0123456789abcdef0123456789abcdef
 PORT=18765; OPORT=18080
 ROOT="$IT/root"; OUT="$IT/out"; WWW="$IT/www"
 mkdir -p "$ROOT" "$OUT"
-P=0; F=0
+P=0; F=0; MOCK=; SRV2=; TP=
 URL="http://127.0.0.1:$PORT"
 
 t()   { local d=$1; shift; if "$@" >"$OUT/last.log" 2>&1; then echo "PASS $d"; P=$((P+1)); else echo "FAIL $d"; sed 's/^/     /' "$OUT/last.log" | head -6; F=$((F+1)); fi; }
@@ -18,12 +18,13 @@ tf()  { local d=$1; shift; if "$@" >"$OUT/last.log" 2>&1; then echo "FAIL $d (ex
 tfm() { local d=$1 pat=$2; shift 2; if "$@" >"$OUT/last.log" 2>&1; then echo "FAIL $d (expected an error)"; F=$((F+1)); elif grep -qiE "$pat" "$OUT/last.log"; then echo "PASS $d"; P=$((P+1)); else echo "FAIL $d (wrong error)"; sed 's/^/     /' "$OUT/last.log" | head -4; F=$((F+1)); fi; }
 same() { cmp -s "$1" "$2"; }
 tree_hashes() { (cd "$1" && find . -type f | LC_ALL=C sort | while read -r f; do sha256sum "$f"; done); }
+export -f tree_hashes
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 AUTH=(-H "Authorization: Bearer $TOKEN")
 
 cleanup() {
   mountpoint -q "$ROOT/mnt" 2>/dev/null && umount "$ROOT/mnt" 2>/dev/null
-  kill $SRV $ORIGIN 2>/dev/null; wait 2>/dev/null
+  kill $SRV $ORIGIN $MOCK $SRV2 $TP 2>/dev/null; wait 2>/dev/null
 }
 trap cleanup EXIT
 
@@ -203,6 +204,132 @@ if mount -t tmpfs -o size=64m tmpfs "$ROOT/mnt" 2>/dev/null; then
 else
   echo "SKIP cross-device move (cannot mount tmpfs here)"
 fi
+
+echo "== mtime is preserved"
+touch -d @1620216000 "$OUT/small.bin"
+t   "put keeps the local mtime" bash -c "'$CS' put -f '$OUT/small.bin' /mt.bin && [ \$(stat -c %Y '$ROOT/mt.bin') = 1620216000 ]"
+t   "get keeps the remote mtime" bash -c "'$CS' get -f /mt.bin '$OUT/dl/mt.bin' && [ \$(stat -c %Y '$OUT/dl/mt.bin') = 1620216000 ]"
+t   "server cp keeps the mtime" bash -c "'$CS' cp /mt.bin /mt2.bin && [ \$(stat -c %Y '$ROOT/mt2.bin') = 1620216000 ]"
+
+echo "== sync"
+mkdir -p "$OUT/proj/src" "$OUT/proj/data/raw" "$OUT/proj/.git" "$OUT/proj/empty"
+echo a > "$OUT/proj/src/a.py"; echo b > "$OUT/proj/src/b.py"; head -c 200000 /dev/urandom > "$OUT/proj/data/raw/big.bin"
+echo x > "$OUT/proj/data/x.txt"; echo cfg > "$OUT/proj/.git/config"; echo junk > "$OUT/proj/junk.pyc"
+touch -d @1577836800 "$OUT/proj/data/x.txt"
+t   "sync push" "$CS" sync "$OUT/proj" /proj --exclude '.git/' --exclude '*.pyc'
+t   "  files identical" bash -c "diff <(cd '$OUT/proj' && find . -type f ! -path './.git/*' ! -name '*.pyc' | sort | xargs sha256sum) <(cd '$ROOT/proj' && find . -type f | sort | xargs sha256sum)"
+t   "  excluded paths were not uploaded" bash -c "[ ! -e '$ROOT/proj/junk.pyc' ] && [ ! -e '$ROOT/proj/.git' ]"
+t   "  empty directory was created" test -d "$ROOT/proj/empty"
+t   "  mtime was preserved" bash -c "[ \$(stat -c %Y '$OUT/proj/src/a.py') = \$(stat -c %Y '$ROOT/proj/src/a.py') ]"
+t   "second sync transfers nothing" bash -c "'$CS' sync '$OUT/proj' /proj --exclude '.git/' --exclude '*.pyc' | grep -q 'upload 0 file(s)'"
+echo more >> "$OUT/proj/src/a.py"; echo new > "$OUT/proj/new.txt"; rm "$OUT/proj/src/b.py"
+t   "sync sends only the changed + new files" bash -c "'$CS' sync '$OUT/proj' /proj --exclude '.git/' --exclude '*.pyc' | grep -q 'upload 2 file(s).*0 deleted'"
+t   "  without --delete nothing is removed" test -f "$ROOT/proj/src/b.py"
+t   "--delete -n only reports" bash -c "'$CS' sync -n --delete '$OUT/proj' /proj --exclude '.git/' --exclude '*.pyc' | grep -q '^- src/b.py' && test -f '$ROOT/proj/src/b.py'"
+"$CS" mkdir /proj/olddir >/dev/null; "$CS" write /proj/olddir/f.txt --text x >/dev/null
+t   "--delete removes extra files and directories" bash -c "'$CS' sync --delete '$OUT/proj' /proj --exclude '.git/' --exclude '*.pyc' && [ ! -e '$ROOT/proj/src/b.py' ] && [ ! -e '$ROOT/proj/olddir' ]"
+t   "  but never the excluded paths' counterparts" test -f "$ROOT/proj/src/a.py"
+"$CS" write /proj/data/x.txt --text remote-edit >/dev/null
+t   "sync skips files that are newer on the server" bash -c "'$CS' sync '$OUT/proj' /proj --exclude '.git/' | grep -q 'destination is newer' && grep -q remote-edit '$ROOT/proj/data/x.txt'"
+t   "--force overwrites them" bash -c "'$CS' sync --force '$OUT/proj' /proj --exclude '.git/' && grep -qx x '$ROOT/proj/data/x.txt'"
+mkdir -p "$OUT/pulled"
+t   "sync --pull" "$CS" sync --pull "$OUT/pulled" /proj
+t   "  trees identical" bash -c "diff <(cd '$ROOT/proj' && find . -type f | sort | xargs sha256sum) <(cd '$OUT/pulled' && find . -type f | sort | xargs sha256sum)"
+t   "  empty directory came along" test -d "$OUT/pulled/empty"
+t   "  mtime was preserved" bash -c "[ \$(stat -c %Y '$ROOT/proj/src/a.py') = \$(stat -c %Y '$OUT/pulled/src/a.py') ]"
+t   "second pull transfers nothing" bash -c "'$CS' sync --pull '$OUT/pulled' /proj | grep -q 'download 0 file(s)'"
+echo local-extra > "$OUT/pulled/extra.txt"
+t   "pull --delete removes local extras" bash -c "'$CS' sync --pull --delete '$OUT/pulled' /proj && [ ! -e '$OUT/pulled/extra.txt' ]"
+tfm "sync of a missing remote dir (pull)" "no such directory" "$CS" sync --pull "$OUT/pulled2" /nope
+tfm "sync refuses a file as source" "not a directory" "$CS" sync "$OUT/small.bin" /x
+
+echo "== tail"
+seq -f 'l%g' 1 20 | "$CS" write /log.txt >/dev/null
+t   "tail shows the last 10 lines" bash -c "[ \$('$CS' tail /log.txt | wc -l) = 10 ] && [ \"\$('$CS' tail /log.txt | head -1)\" = l11 ]"
+t   "tail -n 3" bash -c "[ \"\$('$CS' tail -n 3 /log.txt | tr '\n' ' ')\" = 'l18 l19 l20 ' ]"
+tfm "tail of a missing file" "no such file" "$CS" tail /nope.log
+"$CS" tail -f -n 2 /log.txt >"$OUT/tail.out" 2>"$OUT/tail.err" & TP=$!
+sleep 2; printf 'appended-1\nappended-2\n' >> "$ROOT/log.txt"; sleep 2.5
+printf 'fresh-start\n' > "$ROOT/log.txt"; sleep 2.5
+kill $TP 2>/dev/null; wait $TP 2>/dev/null; TP=
+t   "tail -f prints the initial lines" bash -c "grep -q l20 '$OUT/tail.out' && ! grep -q l18 '$OUT/tail.out'"
+t   "tail -f follows appended lines" grep -q appended-2 "$OUT/tail.out"
+t   "tail -f recovers from truncation" bash -c "grep -q fresh-start '$OUT/tail.out' && grep -q truncated '$OUT/tail.err'"
+
+echo "== save / restore"
+mkdir -p "$ROOT/work/sub/deep" "$ROOT/work/emptydir"
+echo one > "$ROOT/work/a.txt"; echo two > "$ROOT/work/sub/b.txt"; head -c 300000 /dev/urandom > "$ROOT/work/sub/deep/c.bin"
+touch -d @1620216000 "$ROOT/work/a.txt"
+ln -s /etc "$ROOT/work/link"
+tree_hashes "$ROOT/work" > "$OUT/work.hashes"
+mkdir -p "$OUT/saves"
+t   "save as tar.gz (default name)" "$CS" save /work -o "$OUT/saves/"
+t   "  name carries a timestamp" bash -c "ls '$OUT/saves' | grep -Eq '^work-[0-9]{8}-[0-9]{6}\.tar\.gz$'"
+t   "  archive lists the tree" bash -c "tar -tzf '$OUT'/saves/work-*.tar.gz | grep -q 'work/sub/deep/c.bin'"
+t   "save as zip" "$CS" save /work -o "$OUT/saves/work.zip" --format zip
+t   "  zip is valid and complete" python3 -c "
+import zipfile,sys
+z=zipfile.ZipFile('$OUT/saves/work.zip'); assert z.testzip() is None
+n=z.namelist(); assert 'work/sub/deep/c.bin' in n and 'work/a.txt' in n, n
+assert not any(x.rstrip('/').endswith('link') for x in n), n"
+tfm "save refuses to overwrite" "already exists" "$CS" save /work -o "$OUT/saves/work.zip" --format zip
+tfm "save rejects unknown formats" "unknown format" "$CS" save /work --format rar
+echo nope > "$OUT/bad.txt"
+tfm "restore rejects unsupported archives" "unsupported archive" "$CS" restore "$OUT/bad.txt"
+"$CS" rm -r /work >/dev/null
+t   "restore tar.gz" bash -c "'$CS' restore '$OUT'/saves/work-*.tar.gz /"
+t   "  files identical to the saved state" bash -c "diff '$OUT/work.hashes' <(tree_hashes '$ROOT/work')" 
+t   "  empty directory is back" test -d "$ROOT/work/emptydir"
+t   "  symlink was not restored" test ! -e "$ROOT/work/link" -a ! -L "$ROOT/work/link"
+t   "  mtime came back" bash -c "[ \$(stat -c %Y '$ROOT/work/a.txt') = 1620216000 ]"
+t   "  staging area cleaned up" test ! -e "$ROOT/.cs-restore"
+t   "restore zip into another place" bash -c "'$CS' restore '$OUT/saves/work.zip' /restored && diff <(cd '$OUT' && cat work.hashes | sed 's#  \./#  ./#') <(tree_hashes '$ROOT/restored/work')"
+
+echo "== automatic reconnect (mock GitHub gist API)"
+GH=ghp_testtoken1234567890; MPORT=18090; GLOG="$IT/gh.log"
+python3 "$HERE/mockgh.py" $MPORT $GH "$GLOG" >"$IT/mock.log" 2>&1 & MOCK=$!
+sleep 1
+export CS_GITHUB_API="http://127.0.0.1:$MPORT"
+CFG2="$IT/cfg2"
+tfm "setup rejects a bad GitHub token" "rejected the token" env XDG_CONFIG_HOME="$CFG2" "$CS" setup --github-token wrong-token-value
+env XDG_CONFIG_HOME="$CFG2" "$CS" setup --github-token $GH > "$OUT/setup.out" 2>&1
+t   "setup creates a gist and prints the secrets" bash -c "grep -q 'CS_GIST_ID  *g1' '$OUT/setup.out' && grep -Eq 'CS_TOKEN  *[0-9a-f]{64}' '$OUT/setup.out'"
+FIXED=$(sed -n 's/^ *CS_TOKEN  *//p' "$OUT/setup.out")
+t   "  the secret gist was created as non-public" grep -q '"public": false' "$GLOG"
+t   "  profile stores the gist but no stale address" bash -c "grep -q '\"gist_id\": \"g1\"' '$CFG2/cs/profile.json' && grep -q '\"url\": \"\"' '$CFG2/cs/profile.json'"
+tfm "before any server runs, cs explains that it is stopped" "shut down" env XDG_CONFIG_HOME="$CFG2" "$CS" ls /
+cat > "$IT/fake-cloudflared" <<'EOS'
+#!/bin/sh
+echo "INF |  https://fake-$$-abcd.trycloudflare.com  |" >&2
+exec sleep 60
+EOS
+chmod +x "$IT/fake-cloudflared"
+start_pub() { # $1 = port
+  env CS_TOKEN=$FIXED CS_GIST_ID=g1 CS_GITHUB_TOKEN=$GH CS_SKIP_TUNNEL_CHECK=1 "$CS" serve --tunnel cloudflared --cloudflared "$IT/fake-cloudflared" --port "$1" --root "$ROOT" --platform generic >"$IT/pub$1.out" 2>"$IT/pub$1.err" &
+  SRV2=$!
+}
+start_pub 18770
+for i in $(seq 50); do grep -q '"state": "running"' "$GLOG" 2>/dev/null && break; sleep 0.2; done
+t   "server published its tunnel address to the gist" bash -c "grep PATCH '$GLOG' | grep -q 'trycloudflare.com' && grep PATCH '$GLOG' | grep -q 'running'"
+t   "  using the right GitHub token" bash -c "! grep -q '\"auth\": false' '$GLOG' || [ \$(grep -c '\"auth\": false' '$GLOG') = 1 ]"
+t   "  the fixed token is NOT printed in the notebook output" bash -c "! grep -q '$FIXED' '$IT/pub18770.out' '$IT/pub18770.err' && grep -q '^ENDPOINT https://fake' '$IT/pub18770.out'"
+# Point the gist at the reachable local address (the fake tunnel URL is not routable).
+set_gist() { curl -s -X PATCH -H "Authorization: Bearer $GH" -d "{\"files\":{\"cs-endpoint.json\":{\"content\":$(python3 -c "import json,sys;print(json.dumps(json.dumps({'url':sys.argv[1],'state':sys.argv[2],'updated':$(date +%s),'platform':'colab','version':'x'})))" "$1" "$2")}}}" "$CS_GITHUB_API/gists/g1" >/dev/null; }
+set_gist http://127.0.0.1:18770 running
+t   "cs finds the server with no connect step" bash -c "XDG_CONFIG_HOME='$CFG2' '$CS' ls / | grep -q proj"
+t   "  cs info reports the auto-connect status" bash -c "XDG_CONFIG_HOME='$CFG2' '$CS' info | grep -q 'address published'"
+kill $SRV2; wait $SRV2 2>/dev/null; SRV2=
+for i in $(seq 30); do grep PATCH "$GLOG" | tail -1 | grep -q stopped && break; sleep 0.2; done
+t   "a clean shutdown marks the endpoint as stopped" bash -c "grep PATCH '$GLOG' | tail -1 | grep -q 'stopped'"
+tfm "cs says so instead of timing out" "shut down" env XDG_CONFIG_HOME="$CFG2" "$CS" ls /
+start_pub 18771
+sleep 2
+set_gist http://127.0.0.1:18771 running
+t   "after a restart on a new address cs follows it" bash -c "XDG_CONFIG_HOME='$CFG2' '$CS' ls / | grep -q proj && grep -q 18771 '$CFG2/cs/profile.json'"
+set_gist http://127.0.0.1:18999 running
+tfm "a dead address is explained" "recycled|may have been" env XDG_CONFIG_HOME="$CFG2" "$CS" ls /
+t   "manual connect still works and switches auto mode off" bash -c "XDG_CONFIG_HOME='$CFG2' '$CS' connect http://127.0.0.1:18771 --token $FIXED >/dev/null && ! grep -q gist_id '$CFG2/cs/profile.json'"
+unset CS_GITHUB_API
 
 echo
 echo "passed: $P   failed: $F"

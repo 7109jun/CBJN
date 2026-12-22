@@ -23,6 +23,18 @@ pub enum Cmd {
         #[arg(long, env = "CS_TOKEN")]
         token: String,
     },
+    /// One-time setup for automatic reconnects: creates a secret gist and a fixed access token
+    Setup {
+        /// GitHub token with the `gist` scope
+        #[arg(long, env = "CS_GITHUB_TOKEN", hide_env_values = true)]
+        github_token: String,
+        /// Fixed access token to use (default: a random one is generated)
+        #[arg(long, env = "CS_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        /// Reuse an existing gist instead of creating a new one
+        #[arg(long)]
+        gist_id: Option<String>,
+    },
     /// Show server, disk and Google Drive status
     Info,
     /// List a remote directory
@@ -113,6 +125,57 @@ pub enum Cmd {
         #[arg(short, long)]
         detach: bool,
     },
+    /// Mirror a local directory to the server (or --pull the other way); only changed files move
+    Sync {
+        local: String,
+        remote: String,
+        /// Download instead: make the local directory match the server
+        #[arg(long)]
+        pull: bool,
+        /// Delete files on the destination that do not exist on the source
+        #[arg(long)]
+        delete: bool,
+        /// Show what would happen without changing anything
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+        /// Overwrite destination files even if they are newer
+        #[arg(short, long)]
+        force: bool,
+        /// Skip paths matching this glob (repeatable), e.g. --exclude '*.pyc' --exclude .git/
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+    },
+    /// Show the end of a remote file; -f keeps following it (training logs)
+    Tail {
+        path: String,
+        #[arg(short = 'f', long)]
+        follow: bool,
+        /// Number of lines to show first
+        #[arg(short = 'n', long, default_value_t = 10)]
+        lines: usize,
+    },
+    /// Save a remote folder or file as a local archive (tar.gz or zip) to continue later
+    Save {
+        remote: String,
+        /// Output file or directory (default: ./<name>-<timestamp>.<format>)
+        #[arg(short, long)]
+        out: Option<String>,
+        /// tar.gz | zip
+        #[arg(long, default_value = "tar.gz")]
+        format: String,
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Upload a saved archive and unpack it on the server (the counterpart of `cs save`)
+    Restore {
+        archive: String,
+        /// Where to unpack on the server (archive entries keep their top-level folder name)
+        #[arg(default_value = "/")]
+        dest: String,
+        /// Keep the uploaded archive on the server
+        #[arg(long)]
+        keep: bool,
+    },
     /// List background jobs, or show one
     Jobs { id: Option<u64> },
     /// Follow a job until it finishes
@@ -131,7 +194,7 @@ pub struct ServeArgs {
     #[arg(long, default_value = "127.0.0.1")]
     pub bind: String,
     /// Access token (default: random, printed at startup)
-    #[arg(long, env = "CS_TOKEN")]
+    #[arg(long, env = "CS_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
     /// cloudflared | none
     #[arg(long, default_value = "cloudflared")]
@@ -142,4 +205,13 @@ pub struct ServeArgs {
     /// auto | colab | kaggle | generic
     #[arg(long, default_value = "auto")]
     pub platform: String,
+    /// Publish the tunnel URL for automatic reconnects: auto (when a gist is configured) | gist | none
+    #[arg(long, default_value = "auto")]
+    pub publish: String,
+    /// Id of the secret gist to publish the URL to (see `cs setup`)
+    #[arg(long, env = "CS_GIST_ID")]
+    pub gist_id: Option<String>,
+    /// GitHub token with the `gist` scope
+    #[arg(long, env = "CS_GITHUB_TOKEN", hide_env_values = true)]
+    pub github_token: Option<String>,
 }

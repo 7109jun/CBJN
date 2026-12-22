@@ -114,6 +114,9 @@ async fn launch(bin: &Path, port: u16) -> Result<Tunnel> {
 }
 
 async fn wait_reachable(http: &reqwest::Client, url: &str) -> bool {
+    if std::env::var_os("CS_SKIP_TUNNEL_CHECK").is_some() {
+        return true; // used by the test-suite, whose fake tunnel URL is not routable
+    }
     for _ in 0..30 {
         if let Ok(r) = http.get(format!("{url}/healthz")).send().await {
             if r.status().is_success() {
@@ -126,7 +129,7 @@ async fn wait_reachable(http: &reqwest::Client, url: &str) -> bool {
 }
 
 /// Runs forever: (re)starts the tunnel and calls `announce(url)` for every new public URL.
-pub async fn supervise(bin: PathBuf, port: u16, http: reqwest::Client, announce: impl Fn(&str) + Send + 'static) {
+pub async fn supervise(bin: PathBuf, port: u16, http: reqwest::Client, hint: Option<&'static str>, announce: impl Fn(&str) + Send + 'static) {
     loop {
         match launch(&bin, port).await {
             Ok(mut t) => {
@@ -137,7 +140,12 @@ pub async fn supervise(bin: PathBuf, port: u16, http: reqwest::Client, announce:
                 let status = t.child.wait().await;
                 eprintln!("tunnel stopped ({status:?}); restarting - a NEW url will be printed");
             }
-            Err(e) => eprintln!("tunnel error: {e:#}"),
+            Err(e) => {
+                eprintln!("tunnel error: {e:#}");
+                if let Some(h) = hint {
+                    eprintln!("hint: {h}");
+                }
+            }
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }

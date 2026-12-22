@@ -1,6 +1,7 @@
 mod archive;
 mod download;
 mod error;
+mod extract;
 mod fsops;
 mod jobs;
 mod platform;
@@ -8,7 +9,8 @@ mod sandbox;
 mod tunnel;
 
 use crate::cli::ServeArgs;
-use crate::common::JobInfo;
+use crate::common::{Endpoint, JobInfo};
+use crate::gist;
 use anyhow::{Context, Result, bail};
 use axum::{
     Json, Router,
@@ -88,6 +90,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/system", get(fsops::system))
         .route("/api/list", get(fsops::list))
         .route("/api/stat", get(fsops::stat))
+        .route("/api/tree", get(fsops::tree))
         .route("/api/file", get(fsops::read_file).put(fsops::write_file))
         .route("/api/archive", get(fsops::archive))
         .route("/api/mkdir", post(fsops::mkdir))
@@ -96,6 +99,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/path", delete(fsops::rm))
         .route("/api/jobs", get(list_jobs))
         .route("/api/jobs/download", post(download::start))
+        .route("/api/jobs/extract", post(extract::start))
         .route("/api/jobs/{id}", get(get_job).delete(cancel_job))
         .layer(middleware::from_fn_with_state(state.clone(), auth));
     Router::new().route("/healthz", get(|| async { "ok" })).merge(api).with_state(state)
@@ -142,24 +146,75 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
         eprintln!("warning: listening on {} without TLS; only do this on a trusted network", args.bind);
     }
 
-    let tunnel_mode = args.tunnel.as_str();
-    match tunnel_mode {
+    // Automatic reconnects: publish every new tunnel URL to a secret gist.
+    let publisher = match (args.publish.as_str(), &args.gist_id, &args.github_token) {
+        ("none", ..) => None,
+        ("auto" | "gist", Some(id), Some(tok)) => Some((gist::Gist::new(http.clone(), tok), id.trim().to_string())),
+        ("auto", ..) => None,
+        ("gist", ..) => bail!("--publish gist needs --gist-id (CS_GIST_ID) and --github-token (CS_GITHUB_TOKEN); run `cs setup` on your PC"),
+        (other, ..) => bail!("unknown --publish '{other}' (auto|gist|none)"),
+    };
+    let generated_token = args.token.is_none();
+    let last_url: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let endpoint = {
+        let platform = platform.name().to_string();
+        move |url: &str, state: &str| Endpoint {
+            url: url.to_string(),
+            state: state.to_string(),
+            updated: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+            platform: platform.clone(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    };
+
+    match args.tunnel.as_str() {
         "none" => {
+            if publisher.is_some() {
+                eprintln!("warning: --tunnel none has no public URL, nothing will be published");
+            }
             eprintln!("listening on http://{}:{}", args.bind, port);
             println!("CONNECT cs connect http://127.0.0.1:{port} --token {token}");
         }
         "cloudflared" => {
-            let bin = tunnel::locate_or_download(args.cloudflared.as_deref(), &http).await?;
-            let token = token.clone();
-            tokio::spawn(tunnel::supervise(bin, port, http, move |url| {
-                println!("CONNECT cs connect {url} --token {token}");
+            let bin = tunnel::locate_or_download(args.cloudflared.as_deref(), &http)
+                .await
+                .map_err(|e| match platform.network_hint() {
+                    Some(h) => e.context(h),
+                    None => e,
+                })?;
+            let (token, last, publisher2, endpoint2) = (token.clone(), last_url.clone(), publisher.clone(), endpoint.clone());
+            tokio::spawn(tunnel::supervise(bin, port, http, platform.network_hint(), move |url| {
+                if generated_token {
+                    println!("CONNECT cs connect {url} --token {token}");
+                } else {
+                    // The token is a fixed secret the user configured; keep it out of notebook output.
+                    println!("ENDPOINT {url}");
+                }
+                *last.lock().unwrap() = Some(url.to_string());
+                if let Some((g, id)) = &publisher2 {
+                    let (g, id, ep) = (g.clone(), id.clone(), endpoint2(url, "running"));
+                    tokio::spawn(async move {
+                        match g.update_retry(&id, &ep).await {
+                            Ok(()) => eprintln!("published the new URL to gist {id}; `cs` on your PC will find it automatically"),
+                            Err(e) => eprintln!("warning: could not publish the URL: {e:#}"),
+                        }
+                    });
+                }
             }));
             eprintln!("starting cloudflared tunnel ...");
         }
         other => bail!("unknown tunnel '{other}' (cloudflared|none)"),
     }
+    if publisher.is_some() && generated_token {
+        eprintln!("note: no fixed token configured (CS_TOKEN); every restart gets a new random token, so `cs` cannot reconnect by itself");
+    }
 
     axum::serve(listener, router(state)).with_graceful_shutdown(shutdown_signal()).await?;
+
+    // Best effort: tell clients this endpoint is gone (a killed Colab runtime never gets here).
+    if let (Some((g, id)), Some(url)) = (&publisher, last_url.lock().unwrap().clone()) {
+        let _ = tokio::time::timeout(Duration::from_secs(8), g.update(id, &endpoint(&url, "stopped"))).await;
+    }
     Ok(())
 }
 

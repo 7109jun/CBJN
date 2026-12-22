@@ -16,6 +16,27 @@ pub fn fmt_time(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", rem / 3600, rem % 3600 / 60)
 }
 
+/// `YYYYMMDD-HHMMSS` in UTC, for file names.
+pub fn stamp(secs: u64) -> String {
+    let (y, m, d) = civil_from_days((secs / 86_400) as i64);
+    let rem = secs % 86_400;
+    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// "5m", "3h 12m", "2d 4h".
+pub fn age(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m", secs / 60),
+        3600..=86_399 => format!("{}h {:02}m", secs / 3600, secs % 3600 / 60),
+        _ => format!("{}d {}h", secs / 86_400, secs % 86_400 / 3600),
+    }
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
@@ -38,6 +59,15 @@ mod tests {
         assert_eq!(fmt_time(0), "1970-01-01 00:00");
         assert_eq!(fmt_time(1_700_000_000), "2023-11-14 22:13");
         assert_eq!(fmt_time(1_709_164_800), "2024-02-29 00:00");
+    }
+
+    #[test]
+    fn stamps_and_ages() {
+        assert_eq!(stamp(1_700_000_000), "20231114-221320");
+        assert_eq!(age(59), "59s");
+        assert_eq!(age(300), "5m");
+        assert_eq!(age(3 * 3600 + 12 * 60), "3h 12m");
+        assert_eq!(age(2 * 86_400 + 4 * 3600), "2d 4h");
     }
 
     #[test]

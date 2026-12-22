@@ -83,7 +83,9 @@ class H(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         p = self.path.split("?")[0]
-        print("REQ", self.command, p, self.headers.get("Range"), flush=True)
+        # one write() per line: handler threads must not interleave pieces of each other's lines
+        sys.stdout.write("REQ %s %s %s\n" % (self.command, p, self.headers.get("Range")))
+        sys.stdout.flush()
         if p == "/big.bin": return self.serve_file("big.bin")
         if p == "/small.bin": return self.serve_file("small.bin")
         if p == "/empty.bin": return self.serve_file("empty.bin")

@@ -5,7 +5,11 @@ use bytes::Bytes;
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use std::future::Future;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+/// The endpoint record last read from the gist during this run (for error hints and `cs info`).
+pub static ENDPOINT: OnceLock<Endpoint> = OnceLock::new();
 
 #[derive(Debug)]
 pub struct HttpError {
@@ -78,8 +82,35 @@ impl Api {
         Ok(Self { http, base: url.trim_end_matches('/').to_string(), token: token.to_string() })
     }
 
-    pub fn from_config() -> Result<Self> {
-        let p = config::load()?;
+    /// Build the client from `CS_URL`/`CS_TOKEN`, or from the saved profile. With automatic
+    /// reconnect set up (`cs setup`), the current address is looked up from the gist first.
+    pub async fn from_config() -> Result<Self> {
+        if let (Ok(url), Ok(token)) = (std::env::var("CS_URL"), std::env::var("CS_TOKEN")) {
+            return Self::new(&url, &token);
+        }
+        let mut p = config::load()?;
+        if let (Some(id), Some(gt)) = (p.gist_id.clone(), p.github_token.clone()) {
+            match crate::gist::Gist::new(Client::new(), &gt).read(&id).await {
+                Ok(ep) => {
+                    let _ = ENDPOINT.set(ep.clone());
+                    if ep.state == "stopped" {
+                        anyhow::bail!(
+                            "the server shut down {} ago. Start it again in your Colab/Kaggle notebook (it publishes its new address by itself)",
+                            super::fmt::age(super::fmt::now_secs().saturating_sub(ep.updated))
+                        );
+                    }
+                    if ep.url != p.url {
+                        p.url = ep.url;
+                        let _ = config::save(&p);
+                    }
+                }
+                Err(e) if !p.url.is_empty() => eprintln!("warning: {e:#}; using the last known address"),
+                Err(e) => return Err(e.context("cannot look up the server address")),
+            }
+        }
+        if p.url.is_empty() {
+            anyhow::bail!("the server address is not known yet. Start the server in your notebook; once it publishes its address `cs` finds it by itself");
+        }
         Self::new(&p.url, &p.token)
     }
 
@@ -185,18 +216,20 @@ impl Api {
 
     /// One chunk of a (resumable) upload. See the server's `write_file`.
     #[allow(clippy::too_many_arguments)]
-    pub async fn put_chunk(&self, remote: &str, offset: u64, fin: bool, total: u64, overwrite: bool, if_match: Option<&str>, data: Bytes) -> Result<PutResp> {
+    pub async fn put_chunk(&self, remote: &str, offset: u64, fin: bool, total: u64, overwrite: bool, if_match: Option<&str>, mtime: Option<u64>, data: Bytes) -> Result<PutResp> {
         let b = |v: bool| if v { "true" } else { "false" };
-        let url = self.url(
-            "/api/file",
-            &[
-                ("path", remote),
-                ("offset", &offset.to_string()),
-                ("final", b(fin)),
-                ("total", &total.to_string()),
-                ("overwrite", b(overwrite)),
-            ],
-        );
+        let mut params = vec![
+            ("path", remote.to_string()),
+            ("offset", offset.to_string()),
+            ("final", b(fin).to_string()),
+            ("total", total.to_string()),
+            ("overwrite", b(overwrite).to_string()),
+        ];
+        if let (true, Some(m)) = (fin, mtime) {
+            params.push(("mtime", m.to_string()));
+        }
+        let borrowed: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let url = self.url("/api/file", &borrowed);
         let mut rb = self.put(&url).body(data);
         if let Some(m) = if_match {
             rb = rb.header("x-cs-if-match", m);
@@ -224,6 +257,21 @@ impl Api {
             return Err(HttpError { status: 400, msg: "server ignored the Range header; cannot resume".into() }.into());
         }
         Ok(resp)
+    }
+
+    /// Recursive listing. `None` if the directory does not exist.
+    pub async fn tree(&self, path: &str) -> Result<Option<TreeResp>> {
+        let r = retry(|| async { Self::json::<TreeResp>(self.get(&self.url("/api/tree", &[("path", path)]))).await }).await;
+        match r {
+            Ok(t) => Ok(Some(t)),
+            Err(e) if http_status(&e) == Some(404) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn start_extract(&self, req: &ExtractRequest) -> Result<u64> {
+        let r: OpResult = Self::json(self.post(&self.url("/api/jobs/extract", &[])).json(req)).await?;
+        r.job.ok_or_else(|| anyhow::anyhow!("server did not return a job id"))
     }
 
     pub async fn archive(&self, path: &str) -> Result<Response> {

@@ -46,6 +46,17 @@ impl Platform {
         }
     }
 
+    /// Shown when the tunnel cannot start: the usual platform-specific cause.
+    pub fn network_hint(self) -> Option<&'static str> {
+        match self {
+            Self::Kaggle => Some(
+                "Kaggle: turn Internet ON in the notebook's right-hand Session options panel (it needs a phone-verified account).",
+            ),
+            Self::Colab => Some("Colab: check that the runtime is connected and has network access."),
+            Self::Generic => None,
+        }
+    }
+
     /// Google Drive is only handled on Colab, where the notebook mounts it at /content/drive.
     pub fn drive(self) -> Option<DriveInfo> {
         if self != Self::Colab {
