@@ -274,6 +274,10 @@ impl Explorer {
                     out.push(Action::OpenFile(path.clone()));
                     ui.close();
                 }
+                if ui.button(v.t("Open in Firefox", "Firefox로 열기")).clicked() {
+                    out.push(Action::BrowseServerFile(path.clone()));
+                    ui.close();
+                }
                 if ui.button(v.t("Download", "다운로드")).clicked() {
                     out.push(Action::Download { path: path.clone(), archive: None });
                     ui.close();

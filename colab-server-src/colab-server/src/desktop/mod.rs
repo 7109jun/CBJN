@@ -1,11 +1,12 @@
 //! Colab Server Desktop: a small native "operating system" window for your Colab/Kaggle runtime.
-//! A light-themed desktop with a File Explorer, Notepad, Recycle Bin, Clock, Calendar, Capture Tool
+//! A light-themed desktop with a File Explorer, Firefox (opens your PC's browser), Notepad, Recycle Bin, Clock, Calendar, Capture Tool
 //! and a Tasks window, all driven with the mouse and keyboard.
 
 mod app;
 mod capture;
 mod clock;
 mod explorer;
+mod firefox;
 mod fonts;
 mod icons;
 mod jobs;
@@ -22,7 +23,7 @@ use std::sync::Arc;
 
 #[derive(Default, Clone, Debug)]
 pub struct Options {
-    /// Windows to open at start: `explorer[:/path]`, `notepad[:/path]`, `trash`, `clock`, `calendar`, `capture`, `jobs`.
+    /// Windows to open at start: `explorer[:/path]`, `notepad[:/path]`, `trash`, `clock`, `calendar`, `capture`, `jobs`, `firefox`.
     pub open: Vec<String>,
     /// Take a screenshot of the desktop, save it as PNG and exit (used for testing).
     pub shot: Option<PathBuf>,

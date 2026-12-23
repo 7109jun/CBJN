@@ -4,6 +4,7 @@ use eframe::egui;
 use super::capture::{self, Capture};
 use super::clock::{self, Calendar};
 use super::explorer::{Explorer, is_archive};
+use super::firefox::{self, FirefoxWin};
 use super::jobs::JobsWin;
 use super::net::*;
 use super::notepad::Notepad;
@@ -30,6 +31,7 @@ pub enum Content {
     Calendar(Calendar),
     Capture(Capture),
     Jobs(JobsWin),
+    Firefox(FirefoxWin),
 }
 
 pub struct Win {
@@ -94,7 +96,7 @@ pub struct Desktop {
     pub frames: u64,
 }
 
-const APPS: [AppKind; 7] = [AppKind::Explorer, AppKind::Notepad, AppKind::Trash, AppKind::Clock, AppKind::Calendar, AppKind::Capture, AppKind::Jobs];
+const APPS: [AppKind; 8] = [AppKind::Explorer, AppKind::Firefox, AppKind::Notepad, AppKind::Trash, AppKind::Clock, AppKind::Calendar, AppKind::Capture, AppKind::Jobs];
 
 fn downloads_dir() -> PathBuf {
     dirs::download_dir().or_else(|| dirs::home_dir().map(|h| h.join("Downloads"))).unwrap_or_else(|| PathBuf::from("."))
@@ -206,6 +208,10 @@ impl Desktop {
                 }
             }
             "jobs" => self.act(Action::Open(AppKind::Jobs)),
+            "firefox" => match arg {
+                Some(u) => self.act(Action::Browse(u.to_string())),
+                None => self.act(Action::Open(AppKind::Firefox)),
+            },
             _ => {}
         }
     }
@@ -219,6 +225,7 @@ impl Desktop {
             AppKind::Calendar => vec2(400.0, 440.0),
             AppKind::Capture => vec2(620.0, 460.0),
             AppKind::Jobs => vec2(560.0, 420.0),
+            AppKind::Firefox => vec2(560.0, 300.0),
         }
     }
 
@@ -528,7 +535,38 @@ impl Desktop {
                     AppKind::Jobs => {
                         self.add_window(kind, Content::Jobs(JobsWin::default()));
                     }
+                    AppKind::Firefox => {
+                        self.add_window(kind, Content::Firefox(FirefoxWin::default()));
+                    }
                 }
+            }
+            Action::Browse(input) => match firefox::normalize_url(&input).and_then(|u| firefox::launch(&u)) {
+                Ok(b) => {
+                    let m = if self.ko { format!("{b}로 열었어요") } else { format!("Opened in {b}") };
+                    self.toast(m);
+                }
+                Err(e) => self.toast(es(e)),
+            },
+            Action::BrowseServerFile(path) => {
+                let Some(api) = self.need_api() else { return };
+                let ko = self.ko;
+                self.op(String::new(), false, false, async move {
+                    const MAX: u64 = 200 * 1024 * 1024;
+                    let st = api.stat(&path).await?.ok_or_else(|| anyhow::anyhow!("{path}: no such file"))?;
+                    if st.is_dir {
+                        bail!("{path} is a folder");
+                    }
+                    if st.size > MAX {
+                        bail!("{path} is larger than 200 MiB; download it instead");
+                    }
+                    let dir = firefox::preview_dir().join(format!("{}-{}", now_secs(), std::process::id()));
+                    std::fs::create_dir_all(&dir)?;
+                    let local = dir.join(base(&path));
+                    let pb = indicatif::ProgressBar::hidden();
+                    transfer::download_file(&api, &path, &local, st.size, true, st.modified, &pb).await?;
+                    let b = firefox::launch(&firefox::file_url(&local))?;
+                    note(if ko { format!("{b}로 열었어요: {}", base(&path)) } else { format!("Opened {} in {b}", base(&path)) })
+                });
             }
             Action::OpenExplorerAt(p) => self.open_explorer(&p),
             Action::OpenFile(path) => {
@@ -1185,6 +1223,7 @@ impl Desktop {
                     Content::Calendar(c) => c.ui(ui, &view),
                     Content::Capture(c) => c.ui(ui, &view, acts),
                     Content::Jobs(j) => j.ui(ui, &view, acts),
+                    Content::Firefox(f) => f.ui(ui, &view, acts),
                 });
             });
             if let Some(r) = resp {
