@@ -79,6 +79,11 @@ jobs:
       - name: Integration tests
         run: sudo bash tests/integration.sh target/release/cs
 
+      - name: MCP server tests
+        run: |
+          python3 -m pip install --user -r mcp/requirements.txt
+          CS_BIN=target/release/cs python3 mcp/test_mcp.py
+
   windows:
     runs-on: windows-latest
 
