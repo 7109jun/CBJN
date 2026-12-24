@@ -19,6 +19,8 @@ Colab/Kaggle 런타임 안에서 작은 서버를 띄우고, **내 PC에서 파�
 
 ## 설치
 
+> Windows·Linux별 자세한 설치 방법(소스 빌드, PATH, 문제 해결)은 **[INSTALL.md](INSTALL.md)**에 있어요.
+
 [릴리스](https://github.com/7109jun/CBJN/releases) 페이지(`v*` 태그를 푸시하면 CI가 만들어요)에서 내 OS에 맞는 파일을 받아요.
 
 | 파일 | 용도 |
